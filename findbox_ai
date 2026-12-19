@@ -1,0 +1,757 @@
+"""
+FindBox 습득물 인식 모듈
+
+B.md 기준 인터페이스:
+- Camera(0)
+- analyze(after, before) -> list[FoundItem]
+- RecognitionError
+- FoundItem.to_dict()
+- FoundItem.photo -> 게시글용 JPEG bytes
+- FoundItem.box -> [ymin, xmin, ymax, xmax] (0~1000)
+
+단독 테스트:
+    python findbox_ai.py
+    python findbox_ai.py --camera 1
+
+키:
+    Space : 새 물건 인식
+    B     : 기준 사진 다시 찍기
+    S     : 카메라 설정 창
+    Q     : 종료
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from google import genai
+from google.genai import types
+
+
+# ============================================================
+# 설정
+# ============================================================
+
+# Gemini 모델. 필요하면 환경변수 FINDBOX_GEMINI_MODEL로 바꿀 수 있음.
+GEMINI_MODEL = os.getenv("FINDBOX_GEMINI_MODEL", "gemini-3.8-flash")
+
+# 새 물건 구분이 자주 틀리면 MEDIUM으로 (대신 느려짐)
+GEMINI_THINKING = types.ThinkingLevel.LOW
+
+# B.md의 종류/색상 목록과 글자까지 동일하게 유지
+CATEGORIES = [
+    "지갑",
+    "무선 이어폰",
+    "학생증/카드",
+    "휴대폰",
+    "텀블러/물병",
+    "열쇠",
+    "우산",
+    "필통/필기구",
+    "책/노트",
+    "가방/파우치",
+    "전자기기",
+    "의류/잡화",
+    "기타",
+]
+
+COLORS = [
+    "흰색",
+    "검정색",
+    "파란색",
+    "초록색",
+    "빨간색",
+    "갈색",
+    "회색",
+    "기타",
+]
+
+# 카메라 기본값
+# USB 카메라마다 지원 여부가 다르므로 set()이 실패해도 프로그램은 계속 동작한다.
+# 카메라 기본값
+# USB 카메라마다 지원 여부가 다르므로 set()이 실패해도 프로그램은 계속 동작한다.
+CAMERA_WIDTH = 1280
+CAMERA_HEIGHT = 720
+CAMERA_FPS = 30
+
+# 카메라 설정 (S 키로 연 설정 창에서 정한 값). 켤 때마다 이 값으로 고정한다.
+CAMERA_AUTOFOCUS = False
+CAMERA_FOCUS = 24                 # 포커스 (기존 값 유지)
+CAMERA_AUTO_EXPOSURE = 0.25       # DirectShow/OpenCV 수동 노출 모드
+CAMERA_EXPOSURE = -8              # 노출 (기존 값 유지)
+CAMERA_AUTO_WB = False
+CAMERA_WHITE_BALANCE = 4475       # 화이트 밸런스 (자동 끔)
+
+CAMERA_PROPS = {
+    cv2.CAP_PROP_ZOOM: 100,
+    cv2.CAP_PROP_BRIGHTNESS: 130,
+    cv2.CAP_PROP_CONTRAST: 130,
+    cv2.CAP_PROP_HUE: 0,
+    cv2.CAP_PROP_SATURATION: 73,
+    cv2.CAP_PROP_SHARPNESS: 128,
+    cv2.CAP_PROP_BACKLIGHT: 0,
+    cv2.CAP_PROP_GAIN: 0,
+}
+
+
+# 촬영 전에 버리는 프레임 수
+CAMERA_WARMUP_FRAMES = 8
+
+# 요청 1번당 최대 대기 시간
+GEMINI_TIMEOUT_MS = 20_000
+
+# 인식 실패 재시도 횟수. 20초씩 2번이어야 아두이노의 60초 안에 끝난다.
+GEMINI_RETRIES = 1
+
+# 너무 작은 박스는 오인식 가능성이 높아 제외
+MIN_BOX_AREA_RATIO = 0.0005
+
+# 비공개 물건 crop 모자이크 칸 수 (긴 변 기준, 작을수록 더 뭉개진다)
+PRIVATE_MOSAIC_BLOCKS = 12
+
+# 항상 비공개로 처리할 종류와 단어
+PRIVATE_CATEGORIES = {"학생증/카드"}
+PRIVATE_WORDS = ("학생증", "신분증", "주민등록증", "운전면허", "신용카드", "체크카드")
+
+# 7자리 이상 숫자 (학번·전화번호·카드번호)
+LONG_NUMBER = re.compile(r"(?:\d[\s-]?){6,}\d")
+
+
+# ============================================================
+# 예외 / 결과 자료형
+# ============================================================
+
+class RecognitionError(RuntimeError):
+    """Gemini 호출 또는 응답 해석에 실패했을 때."""
+
+
+@dataclass
+class FoundItem:
+    category: str
+    name: str
+    color: str
+    features: str
+    is_private: bool
+    photo: bytes
+    box: list[int]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "category": self.category,
+            "name": self.name,
+            "color": self.color,
+            "features": self.features,
+            "is_private": self.is_private,
+        }
+
+
+# ============================================================
+# 카메라
+# ============================================================
+
+class Camera:
+    def __init__(self, index: int = 0):
+        self.index = index
+
+        # Windows에서 USB 카메라가 더 안정적으로 열리는 경우가 많음
+        if os.name == "nt":
+            self.cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap.release()
+                self.cap = cv2.VideoCapture(index)
+        else:
+            self.cap = cv2.VideoCapture(index)
+
+        if not self.cap.isOpened():
+            raise RuntimeError(f"카메라를 열 수 없습니다. camera index={index}")
+
+        self._apply_settings()
+
+        # 카메라가 밝기/초점에 적응할 시간을 조금 준다.
+        time.sleep(0.4)
+        for _ in range(CAMERA_WARMUP_FRAMES):
+            self.cap.read()
+
+    def _try_set(self, prop: int, value: float) -> None:
+        try:
+            self.cap.set(prop, value)
+        except Exception:
+            pass
+
+    def _apply_settings(self) -> None:
+        self._try_set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        self._try_set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        self._try_set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+
+        # 지원하는 카메라에서만 적용됨
+        self._try_set(cv2.CAP_PROP_AUTOFOCUS, 1 if CAMERA_AUTOFOCUS else 0)
+        self._try_set(cv2.CAP_PROP_FOCUS, CAMERA_FOCUS)
+
+        self._try_set(cv2.CAP_PROP_AUTO_EXPOSURE, CAMERA_AUTO_EXPOSURE)
+        self._try_set(cv2.CAP_PROP_EXPOSURE, CAMERA_EXPOSURE)
+
+        if hasattr(cv2, "CAP_PROP_AUTO_WB"):
+            self._try_set(cv2.CAP_PROP_AUTO_WB, 1 if CAMERA_AUTO_WB else 0)
+        if hasattr(cv2, "CAP_PROP_WB_TEMPERATURE"):
+            self._try_set(cv2.CAP_PROP_WB_TEMPERATURE, CAMERA_WHITE_BALANCE)
+
+        for prop, value in CAMERA_PROPS.items():
+            self._try_set(prop, value)
+
+    def read(self) -> np.ndarray:
+        ok, frame = self.cap.read()
+        if not ok or frame is None:
+            raise RuntimeError("카메라 프레임을 읽지 못했습니다.")
+        return frame
+
+    def capture(self) -> np.ndarray:
+        # 최신 프레임 확보
+        frame = None
+        for _ in range(CAMERA_WARMUP_FRAMES):
+            ok, current = self.cap.read()
+            if ok and current is not None:
+                frame = current
+        if frame is None:
+            raise RuntimeError("사진 촬영에 실패했습니다.")
+        return frame.copy()
+
+    def show_settings(self) -> None:
+        # Windows DirectShow 카메라의 제조사 설정창
+        try:
+            self.cap.set(cv2.CAP_PROP_SETTINGS, 1)
+        except Exception:
+            pass
+
+    def release(self) -> None:
+        if getattr(self, "cap", None) is not None:
+            self.cap.release()
+
+    def __enter__(self) -> "Camera":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+# ============================================================
+# 이미지 유틸
+# ============================================================
+
+def _jpeg_bytes(frame: np.ndarray, quality: int = 92) -> bytes:
+    ok, encoded = cv2.imencode(
+        ".jpg",
+        frame,
+        [int(cv2.IMWRITE_JPEG_QUALITY), quality],
+    )
+    if not ok:
+        raise RecognitionError("JPEG 변환에 실패했습니다.")
+    return encoded.tobytes()
+
+
+def _clip_box(box: list[int]) -> list[int]:
+    if not isinstance(box, list) or len(box) != 4:
+        raise RecognitionError(f"잘못된 box 형식: {box!r}")
+
+    vals = []
+    for v in box:
+        try:
+            vals.append(int(round(float(v))))
+        except Exception as e:
+            raise RecognitionError(f"box 값이 숫자가 아닙니다: {box!r}") from e
+
+    ymin, xmin, ymax, xmax = vals
+
+    ymin = max(0, min(1000, ymin))
+    xmin = max(0, min(1000, xmin))
+    ymax = max(0, min(1000, ymax))
+    xmax = max(0, min(1000, xmax))
+
+    if ymax <= ymin or xmax <= xmin:
+        raise RecognitionError(f"잘못된 box 좌표: {vals!r}")
+
+    return [ymin, xmin, ymax, xmax]
+
+
+def _crop_by_box(frame: np.ndarray, box: list[int], padding_ratio: float = 0.08) -> np.ndarray:
+    h, w = frame.shape[:2]
+    ymin, xmin, ymax, xmax = _clip_box(box)
+
+    y1 = int(ymin / 1000 * h)
+    x1 = int(xmin / 1000 * w)
+    y2 = int(ymax / 1000 * h)
+    x2 = int(xmax / 1000 * w)
+
+    pad_y = int((y2 - y1) * padding_ratio)
+    pad_x = int((x2 - x1) * padding_ratio)
+
+    y1 = max(0, y1 - pad_y)
+    x1 = max(0, x1 - pad_x)
+    y2 = min(h, y2 + pad_y)
+    x2 = min(w, x2 + pad_x)
+
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        raise RecognitionError("물건 사진 crop에 실패했습니다.")
+    return crop
+
+
+def _mosaic(frame: np.ndarray) -> np.ndarray:
+    h, w = frame.shape[:2]
+    scale = PRIVATE_MOSAIC_BLOCKS / max(h, w)
+    small_w = max(1, round(w * scale))
+    small_h = max(1, round(h * scale))
+    small = cv2.resize(frame, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    return cv2.resize(small, (w, h), interpolation=cv2.INTER_NEAREST)
+
+
+def hide_private(frame: np.ndarray, private_items: list[FoundItem]) -> np.ndarray:
+    """
+    보관함 전체 사진을 꼭 저장해야 할 때만 사용.
+    비공개 물건 영역을 모자이크한 사본을 돌려준다.
+    """
+    result = frame.copy()
+    h, w = result.shape[:2]
+
+    for item in private_items:
+        if not item.is_private:
+            continue
+
+        ymin, xmin, ymax, xmax = _clip_box(item.box)
+        y1 = max(0, int(ymin / 1000 * h))
+        x1 = max(0, int(xmin / 1000 * w))
+        y2 = min(h, int(ymax / 1000 * h))
+        x2 = min(w, int(xmax / 1000 * w))
+
+        if y2 > y1 and x2 > x1:
+            result[y1:y2, x1:x2] = _mosaic(result[y1:y2, x1:x2])
+
+    return result
+
+
+# ============================================================
+# Gemini
+# ============================================================
+
+def _get_client() -> genai.Client:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RecognitionError(
+            "GEMINI_API_KEY 환경변수가 없습니다. "
+            'PowerShell에서 setx GEMINI_API_KEY "발급받은_키" 실행 후 새 PowerShell을 열어주세요.'
+        )
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
+
+
+def _extract_json(text: str) -> Any:
+    """
+    모델이 ```json ... ``` 또는 설명문을 섞어도 JSON 부분을 최대한 추출한다.
+    """
+    if not text:
+        raise RecognitionError("Gemini 응답이 비어 있습니다.")
+
+    text = text.strip()
+
+    # fenced code 제거
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```$", "", text)
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+
+    # 가장 바깥 배열을 우선 탐색
+    start = text.find("[")
+    end = text.rfind("]")
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(text[start:end + 1])
+        except json.JSONDecodeError:
+            pass
+
+    # 객체로 감싸진 경우
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            obj = json.loads(text[start:end + 1])
+            if isinstance(obj, dict) and "items" in obj:
+                return obj["items"]
+            return obj
+        except json.JSONDecodeError:
+            pass
+
+    raise RecognitionError("Gemini 응답에서 JSON을 읽지 못했습니다.")
+
+
+def _hide_numbers(text: str) -> str:
+    return LONG_NUMBER.sub("***", text).strip()
+
+
+def _validate_item(raw: dict[str, Any]) -> dict[str, Any]:
+    category = str(raw.get("category", "")).strip()
+    name = _hide_numbers(str(raw.get("name", "")))
+    color = str(raw.get("color", "")).strip()
+    features = _hide_numbers(str(raw.get("features", "")))
+    box = _clip_box(raw.get("box", []))
+
+    if category not in CATEGORIES:
+        category = "기타"
+
+    if color not in COLORS:
+        color = "기타"
+
+    if not name:
+        name = category
+
+    if not features:
+        features = "특징 정보 없음"
+
+    # Gemini가 false로 답해도 학생증·카드는 항상 비공개로 처리한다.
+    is_private = (
+        category in PRIVATE_CATEGORIES
+        or bool(raw.get("is_private", False))
+        or any(word in f"{name} {features}" for word in PRIVATE_WORDS)
+    )
+
+    ymin, xmin, ymax, xmax = box
+    area_ratio = ((ymax - ymin) / 1000) * ((xmax - xmin) / 1000)
+    if area_ratio < MIN_BOX_AREA_RATIO:
+        raise RecognitionError("인식된 물건 영역이 너무 작습니다.")
+
+    return {
+        "category": category,
+        "name": name,
+        "color": color,
+        "features": features,
+        "is_private": is_private,
+        "box": box,
+    }
+
+
+def analyze(after: np.ndarray, before: np.ndarray) -> list[FoundItem]:
+    """
+    before/after 보관함 사진을 비교해서 새로 들어온 물건만 찾는다.
+    반환값은 새 물건 하나당 FoundItem 하나.
+    """
+    if after is None or before is None:
+        raise RecognitionError("before/after 이미지가 없습니다.")
+
+    before_jpg = _jpeg_bytes(before, quality=88)
+    after_jpg = _jpeg_bytes(after, quality=88)
+
+    categories_text = ", ".join(CATEGORIES)
+    colors_text = ", ".join(COLORS)
+
+    prompt = f"""
+당신은 분실물 보관함 FindBox의 이미지 비교 모듈이다.
+
+첫 번째 이미지는 물건을 넣기 전(before), 두 번째 이미지는 물건을 넣은 뒤(after)이다.
+두 이미지를 비교해서 AFTER에 새로 추가된 물건만 찾아라.
+
+중요 규칙:
+1. 원래부터 있던 물건은 밀리거나 움직였어도 새 물건이 아니다. BEFORE에 있다가 사라진 물건은 무시한다.
+2. 사람의 손, 팔, 그림자, 반사, 문, 보관함 구조물은 물건으로 보지 않는다.
+3. 새 물건이 여러 개면 모두 반환한다.
+4. 새 물건이 없으면 빈 배열 []만 반환한다.
+5. category는 반드시 아래 13개 중 하나:
+   {categories_text}
+6. color는 반드시 아래 8개 중 하나:
+   {colors_text}
+7. name은 가능한 한 구체적으로 쓴다.
+8. features는 주인이 자기 물건인지 확인하는 데 도움이 되는 외형 특징을 1~2문장으로 쓴다.
+9. 학생증, 신분증, 신용/체크카드, 개인정보가 적힌 카드류처럼 공개하면 위험한 물건이면 is_private=true. 이름·학번·전화번호 같은 개인정보가 보이는 물건도 is_private=true.
+10. box는 AFTER 이미지 기준 물건의 경계상자이며 [ymin, xmin, ymax, xmax], 각 값은 0~1000 정수다.
+11. 보이는 개인정보의 실제 내용(이름, 학번, 카드번호 등)은 name과 features에 절대 적지 않는다.
+
+JSON 배열만 반환하라. 설명, 마크다운, 코드블록은 넣지 마라.
+
+예시:
+[
+  {{
+    "category": "무선 이어폰",
+    "name": "흰색 무선 이어폰 충전 케이스",
+    "color": "흰색",
+    "features": "작은 사각형 충전 케이스이며 앞면에 표시등이 보인다.",
+    "is_private": false,
+    "box": [220, 310, 620, 710]
+  }}
+]
+""".strip()
+
+    client = _get_client()
+
+    last_error: Exception | None = None
+
+    for attempt in range(GEMINI_RETRIES + 1):
+        try:
+            response = client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=[
+                    prompt,
+                    "BEFORE 이미지:",
+                    types.Part.from_bytes(data=before_jpg, mime_type="image/jpeg"),
+                    "AFTER 이미지:",
+                    types.Part.from_bytes(data=after_jpg, mime_type="image/jpeg"),
+                ],
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING),
+                ),
+            )
+
+            data = _extract_json(response.text or "")
+
+            if isinstance(data, dict) and "items" in data:
+                data = data["items"]
+
+            if not isinstance(data, list):
+                raise RecognitionError("Gemini 결과가 배열 형식이 아닙니다.")
+
+            items: list[FoundItem] = []
+
+            for raw in data:
+                if not isinstance(raw, dict):
+                    continue
+
+                try:
+                    item_data = _validate_item(raw)
+                except RecognitionError as e:
+                    # 개별 오인식 하나 때문에 전체 DROP을 실패시키지 않는다.
+                    print(f"[AI] 물건 제외 ({raw.get('category')}): {e}")
+                    continue
+
+                crop = _crop_by_box(after, item_data["box"])
+
+                if item_data["is_private"]:
+                    crop = _mosaic(crop)
+
+                photo = _jpeg_bytes(crop, quality=92)
+
+                items.append(
+                    FoundItem(
+                        category=item_data["category"],
+                        name=item_data["name"],
+                        color=item_data["color"],
+                        features=item_data["features"],
+                        is_private=item_data["is_private"],
+                        photo=photo,
+                        box=item_data["box"],
+                    )
+                )
+
+            return items
+
+        except Exception as e:
+            last_error = e
+            if attempt < GEMINI_RETRIES:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+
+    if isinstance(last_error, RecognitionError):
+        raise last_error
+
+    raise RecognitionError(f"Gemini 인식 실패: {last_error}") from last_error
+
+
+# ============================================================
+# 단독 테스트
+# ============================================================
+
+def _save_jpg(path: Path, frame: np.ndarray) -> None:
+    path.write_bytes(_jpeg_bytes(frame))
+
+
+def _save_results_csv(path: Path, run_no: int, items: list[FoundItem]) -> None:
+    new_file = not path.exists()
+
+    with path.open("a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+
+        if new_file:
+            writer.writerow([
+                "회차",
+                "번호",
+                "category",
+                "name",
+                "color",
+                "features",
+                "is_private",
+                "box",
+            ])
+
+        if not items:
+            writer.writerow([run_no, "", "", "새 물건 없음", "", "", "", ""])
+            return
+
+        for i, item in enumerate(items, start=1):
+            writer.writerow([
+                run_no,
+                i,
+                item.category,
+                item.name,
+                item.color,
+                item.features,
+                item.is_private,
+                json.dumps(item.box, ensure_ascii=False),
+            ])
+
+
+def _draw_items(frame: np.ndarray, items: list[FoundItem]) -> np.ndarray:
+    view = frame.copy()
+    h, w = view.shape[:2]
+
+    for i, item in enumerate(items, start=1):
+        ymin, xmin, ymax, xmax = item.box
+        x1 = int(xmin / 1000 * w)
+        y1 = int(ymin / 1000 * h)
+        x2 = int(xmax / 1000 * w)
+        y2 = int(ymax / 1000 * h)
+
+        cv2.rectangle(view, (x1, y1), (x2, y2), (0, 255, 0), 2)
+
+        # OpenCV 기본 폰트는 한글 렌더링이 안 되므로 번호만 표시
+        cv2.putText(
+            view,
+            str(i),
+            (x1, max(25, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 0),
+            2,
+            cv2.LINE_AA,
+        )
+
+    return view
+
+
+def run_test(camera_index: int) -> None:
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    result_dir = Path("results") / stamp
+    result_dir.mkdir(parents=True, exist_ok=True)
+
+    csv_path = result_dir / "인식결과.csv"
+
+    with Camera(camera_index) as camera:
+        before = camera.capture()
+        _save_jpg(result_dir / "01_기준.jpg", before)
+
+        print(f"[FindBox] 카메라 {camera_index}번 연결 완료")
+        print(f"[FindBox] 결과 폴더: {result_dir.resolve()}")
+        print("[키] Space=인식 / B=기준 다시 찍기 / S=카메라 설정 / Q=종료")
+
+        run_no = 1
+        status = "READY"
+
+        while True:
+            frame = camera.read()
+
+            view = frame.copy()
+            cv2.putText(
+                view,
+                status,
+                (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.0,
+                (255, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+
+            cv2.imshow("FindBox Camera", view)
+
+            key = cv2.waitKey(1) & 0xFF
+
+            if key in (ord("q"), ord("Q")):
+                break
+
+            if key in (ord("b"), ord("B")):
+                before = camera.capture()
+                _save_jpg(result_dir / "01_기준.jpg", before)
+                status = "BASELINE UPDATED"
+                print("[기준] 기준 사진을 다시 찍었습니다.")
+                continue
+
+            if key in (ord("s"), ord("S")):
+                camera.show_settings()
+                continue
+
+            if key == 32:  # Space
+                status = "ANALYZING..."
+                cv2.imshow("FindBox Camera", view)
+                cv2.waitKey(1)
+
+                after = camera.capture()
+                _save_jpg(result_dir / f"{run_no + 1:02d}_전체.jpg", after)
+
+                print(f"\n[인식 {run_no}] Gemini 분석 중...")
+
+                try:
+                    items = analyze(after, before)
+                except RecognitionError as e:
+                    status = "FAIL"
+                    print(f"[실패] {e}")
+                    run_no += 1
+                    continue
+
+                _save_results_csv(csv_path, run_no, items)
+
+                if not items:
+                    status = "NO NEW ITEM"
+                    print("[결과] 새 물건 없음")
+                    # B.md 규칙처럼 새 물건이 없으면 before는 유지
+                    run_no += 1
+                    continue
+
+                for i, item in enumerate(items, start=1):
+                    item_path = result_dir / f"{run_no + 1:02d}_물건{i}.jpg"
+                    item_path.write_bytes(item.photo)
+
+                    print(
+                        f"[물건 {i}] "
+                        f"{item.category} / {item.name} / {item.color} / "
+                        f"private={item.is_private}"
+                    )
+                    print(f"         특징: {item.features}")
+                    print(f"         box: {item.box}")
+
+                preview = _draw_items(after, items)
+                cv2.imshow("FindBox Result", preview)
+
+                # 새 물건을 실제로 찾았을 때만 기준 사진 갱신
+                before = after
+                status = f"FOUND {len(items)} ITEM(S)"
+                run_no += 1
+
+        cv2.destroyAllWindows()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--camera",
+        type=int,
+        default=0,
+        help="USB 카메라 번호 (기본값: 0)",
+    )
+    args = parser.parse_args()
+
+    run_test(args.camera)
+
+
+if __name__ == "__main__":
+    main()
