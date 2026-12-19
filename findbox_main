@@ -1,0 +1,1617 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import queue
+import secrets
+import threading
+import time
+import unicodedata
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import mysql.connector
+import serial
+from fastapi import Body, FastAPI, Header, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from findbox_ai import Camera, analyze, RecognitionError, CATEGORIES, COLORS
+from findbox_match import top_found, top_lost, compare
+
+
+# ============================================================
+# 기본 설정
+# ============================================================
+
+app = FastAPI()
+
+BASE_DIR = Path(__file__).resolve().parent
+PHOTO_DIR = BASE_DIR / "found_photos"
+PHOTO_DIR.mkdir(parents=True, exist_ok=True)
+
+MYSQL_HOST = "localhost"
+MYSQL_USER = "root"
+
+# MySQL 비밀번호는 FINDBOX_MYSQL_PASSWORD 환경 변수에서 읽습니다.
+MYSQL_PASSWORD = os.environ["FINDBOX_MYSQL_PASSWORD"]
+
+MYSQL_DATABASE = "findbox"
+
+BOX_LOCATION = "FindBox 보관함"
+
+SERIAL_PORT = "COM3"
+SERIAL_BAUD = 9600
+CAMERA_INDEX = 0
+
+# 기존 DB는 분실물 등록에 'lost'를 사용하므로 그대로 유지합니다.
+# 과거/외부 데이터가 'searching'을 사용한 경우에도 검색 대상에 포함합니다.
+LOST_ACTIVE_STATUSES = ("lost", "searching")
+LOST_CLOSED_STATUS = "found"
+FOUND_STORED_STATUS = "stored"
+FOUND_RETURNED_STATUS = "returned"
+
+
+# ============================================================
+# 관리자 / 보관함 초기화
+# ============================================================
+
+reset_requests = queue.Queue()
+admin_sessions: set[str] = set()
+
+ADMIN_PASSWORD_HASH = os.getenv(
+    "FINDBOX_ADMIN_PASSWORD_HASH",
+    ""
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class AdminLoginRequest(BaseModel):
+    password: str
+
+
+class ReturnFoundRequest(BaseModel):
+    # 요청 body 생략 가능. 관리자가 실제 주인으로 확인한 분실물 ID를 명시합니다.
+    lost_item_id: int | None = Field(default=None, gt=0)
+
+
+class LostItemCreate(BaseModel):
+    item_name: str
+    category: str
+    color: str
+    features: str | None = None
+    lost_location: str
+    lost_at: datetime
+
+
+def check_admin_token(token: str | None):
+    if not token or token not in admin_sessions:
+        raise HTTPException(
+            status_code=401,
+            detail="관리자 로그인이 필요합니다."
+        )
+
+
+# ============================================================
+# 문자열 정리
+# ============================================================
+
+def clean_text(value: str) -> str:
+    return unicodedata.normalize("NFC", value.strip())
+
+
+def allowed_value(value: str, allowed: list[str]) -> str | None:
+    cleaned = clean_text(value)
+
+    for candidate in allowed:
+        if clean_text(candidate) == cleaned:
+            return candidate
+
+    return None
+
+
+# ============================================================
+# DB 연결
+# ============================================================
+
+def get_db():
+    return mysql.connector.connect(
+        host=MYSQL_HOST,
+        user=MYSQL_USER,
+        password=MYSQL_PASSWORD,
+        database=MYSQL_DATABASE
+    )
+
+
+# ============================================================
+# 파일 경로 안전 처리
+# ============================================================
+
+def resolve_photo_path(image_path_value: str | None) -> Path | None:
+    if not image_path_value:
+        return None
+
+    image_path = Path(image_path_value)
+
+    if not image_path.is_absolute():
+        image_path = BASE_DIR / image_path
+
+    image_path = image_path.resolve()
+    photo_root = PHOTO_DIR.resolve()
+
+    try:
+        image_path.relative_to(photo_root)
+    except ValueError:
+        raise HTTPException(
+            status_code=403,
+            detail="허용되지 않은 파일 경로입니다."
+        )
+
+    return image_path
+
+
+# ============================================================
+# 습득물 DB 처리
+# ============================================================
+
+def save_found_item(item, image_path: Path) -> int:
+    connection = get_db()
+    cursor = connection.cursor()
+
+    sql = """
+        INSERT INTO found_items
+        (
+            item_name,
+            category,
+            color,
+            image_path,
+            status,
+            features,
+            is_private,
+            location
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+    """
+
+    relative_path = image_path.relative_to(BASE_DIR)
+
+    values = (
+        item.name,
+        item.category,
+        item.color,
+        str(relative_path),
+        "stored",
+        item.features,
+        item.is_private,
+        BOX_LOCATION
+    )
+
+    cursor.execute(sql, values)
+    connection.commit()
+
+    found_id = cursor.lastrowid
+
+    cursor.close()
+    connection.close()
+
+    print("[DB] 습득물 저장 완료, ID:", found_id)
+
+    return found_id
+
+
+def get_found_item(found_id: int):
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name AS name,
+            category,
+            color,
+            features,
+            is_private,
+            location,
+            detected_at AS registered_at,
+            status
+        FROM found_items
+        WHERE id = %s
+        """,
+        (found_id,)
+    )
+
+    item = cursor.fetchone()
+
+    cursor.close()
+    connection.close()
+
+    return item
+
+
+def get_stored_found_items():
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name AS name,
+            category,
+            color,
+            features,
+            is_private,
+            location,
+            detected_at AS registered_at,
+            status
+        FROM found_items
+        WHERE status = 'stored'
+        ORDER BY detected_at DESC
+        """
+    )
+
+    items = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    return items
+
+
+# ============================================================
+# 분실물 DB 처리
+# ============================================================
+
+def get_lost_items():
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name AS name,
+            category,
+            color,
+            features,
+            lost_location AS place,
+            lost_at,
+            status
+        FROM lost_items
+        WHERE status IN ('lost', 'searching')
+        ORDER BY created_at DESC
+        """
+    )
+
+    items = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    return items
+
+
+# ============================================================
+# 매칭 DB 처리
+# ============================================================
+
+def save_match(
+    lost_id: int,
+    found_id: int,
+    result
+):
+    connection = get_db()
+    cursor = connection.cursor()
+
+    match_data = json.dumps(
+        result.to_dict(admin=True),
+        ensure_ascii=False,
+        default=str
+    )
+
+    cursor.execute(
+        """
+        INSERT INTO matches
+        (
+            lost_item_id,
+            found_item_id,
+            score,
+            match_data
+        )
+        VALUES (%s, %s, %s, %s)
+        """,
+        (
+            lost_id,
+            found_id,
+            result.score,
+            match_data
+        )
+    )
+
+    connection.commit()
+
+    cursor.close()
+    connection.close()
+
+
+def match_found_item(found_id: int):
+    found = get_found_item(found_id)
+
+    if not found:
+        print("[MATCH] 습득물을 찾을 수 없음")
+        return
+
+    if found.get("status") != FOUND_STORED_STATUS:
+        print("[MATCH] 반환되었거나 보관 중이 아닌 습득물 제외")
+        return
+
+    lost_items = get_lost_items()
+
+    if not lost_items:
+        print("[MATCH] 등록된 분실물이 없음")
+        return
+
+    results = top_lost(
+        found,
+        lost_items
+    )
+
+    if not results:
+        print("[MATCH] 30점 이상 매칭 없음")
+        return
+
+    print(f"[MATCH] 매칭 후보 {len(results)}개 발견")
+
+    for lost, result in results:
+        save_match(
+            lost["id"],
+            found_id,
+            result
+        )
+
+        print(
+            "[MATCH]",
+            "분실물 ID:",
+            lost["id"],
+            "/ 점수:",
+            round(result.score, 1)
+        )
+
+
+# ============================================================
+# 보관함 Worker
+# 현재 Arduino 방식:
+# 1 = 문 열림
+# 0 = 문 닫힘
+# ============================================================
+
+
+def box_worker():
+    # 장치가 연결되지 않거나 도중에 끊기면 5초 후 다시 연결합니다.
+    # 재연결할 때 카메라 기준 사진을 새로 촬영합니다.
+    while True:
+        camera = None
+        arduino = None
+
+        try:
+            print("[BOX] 카메라 연결 중...")
+            camera = Camera(CAMERA_INDEX)
+
+            print("[BOX] 기준 사진 촬영")
+            before = camera.capture()
+
+            print("[BOX] Arduino 연결 중...")
+            arduino = serial.Serial(
+                SERIAL_PORT,
+                SERIAL_BAUD,
+                timeout=1
+            )
+
+            time.sleep(2)
+            print("[BOX] 준비 완료 - DROP 신호 대기 중")
+            box_loop(camera, arduino, before)
+
+        except Exception as e:
+            print("[BOX] 보관함 중단, 5초 뒤 다시 연결:", e)
+
+        finally:
+            if arduino is not None:
+                try:
+                    arduino.close()
+                except Exception as e:
+                    print("[BOX] Arduino 연결 종료 오류:", e)
+
+            if camera is not None:
+                try:
+                    camera.release()
+                except Exception as e:
+                    print("[BOX] 카메라 연결 종료 오류:", e)
+
+        time.sleep(5)
+
+
+def box_loop(camera, arduino, before):
+    while True:
+        # 웹사이트에서 보관함 초기화 요청
+        if not reset_requests.empty():
+            reset_requests.get()
+
+            try:
+                print("[BOX] 보관함 기준 사진 다시 촬영")
+                before = camera.capture()
+                print("[BOX] 기준 사진 초기화 완료")
+
+            except RuntimeError as e:
+                # 사진 촬영 실패 시 작업을 재시작해야 합니다.
+                print("[BOX] 초기화 중 카메라 오류:", e)
+                raise
+            except Exception as e:
+                print("[BOX] 초기화 실패:", e)
+
+        # 읽기 실패 시 box_worker가 장치를 다시 연결하도록 예외를 전파합니다.
+        signal = arduino.readline().decode(errors="ignore").strip()
+
+        if not signal:
+            continue
+
+        print("[BOX] Arduino 신호:", signal)
+
+        # 아두이노 RESET 버튼 처리
+        if signal == "RESET":
+            try:
+                print("[BOX] 보관함 초기화 중")
+                before = camera.capture()
+                print("[BOX] 기준 사진 초기화 완료")
+
+            except RuntimeError as e:
+                print("[BOX] 초기화 중 카메라 오류:", e)
+                raise
+            except Exception as e:
+                print("[BOX] 초기화 실패:", e)
+
+            continue
+
+        # DROP 신호가 아니면 무시
+        if signal != "DROP":
+            continue
+
+        print("[BOX] 문 닫힘 감지!")
+        print("[BOX] 새 물건 확인 시작")
+
+        result = "FAIL"
+
+        try:
+            # 1. 카메라 촬영
+            print("[BOX] 사진 촬영")
+            after = camera.capture()
+
+            # 2. Gemini 분석
+            print("[BOX] Gemini 분석 시작")
+            items = analyze(after, before)
+
+            if not items:
+                print("[BOX] 새 물건 없음")
+            else:
+                print(f"[BOX] 새 물건 {len(items)}개 발견!")
+                saved_count = 0
+
+                for item in items:
+                    print("------------------------")
+                    print("종류:", item.category)
+                    print("이름:", item.name)
+                    print("색상:", item.color)
+                    print("특징:", item.features)
+                    print("비공개:", item.is_private)
+
+                    try:
+                        # 3. 물품 사진 저장
+                        filename = PHOTO_DIR / f"{uuid.uuid4().hex}.jpg"
+                        with open(filename, "wb") as f:
+                            f.write(item.photo)
+                        print("사진 저장:", filename)
+
+                        # 4. MySQL 저장
+                        found_id = save_found_item(item, filename)
+                        print("[BOX] DB 저장 완료:", found_id)
+                        # 등록이 완료된 물건은 매칭 성공 여부와 무관하게 셉니다.
+                        saved_count += 1
+
+                    except Exception as e:
+                        print("[DB] 저장 오류:", e)
+                        continue
+
+                    # 5. 자동 매칭 (오류가 나도 DB 저장은 완료된 상태)
+                    try:
+                        match_found_item(found_id)
+                        print("[BOX] 매칭 완료")
+                    except Exception as e:
+                        print("[MATCH] 오류:", e)
+
+                # 6. 기준 사진 갱신으로 다음 DROP의 중복 등록을 방지합니다.
+                if saved_count > 0:
+                    before = after
+
+                if saved_count == len(items):
+                    result = "OK"
+                    print("[BOX] 등록 완료!")
+                else:
+                    print("[BOX] 일부 물품 저장 실패")
+
+        except RecognitionError as e:
+            print("[BOX] 인식 실패:", e)
+
+        except RuntimeError as e:
+            # 촬영 실패 시 FAIL 전송 후 box_worker에서 카메라를 다시 연결합니다.
+            print("[BOX] 카메라 오류:", e)
+            raise
+
+        except Exception as e:
+            print("[BOX] 처리 오류:", e)
+
+        finally:
+            # 7. 결과를 아두이노에 전송
+            try:
+                arduino.write((result + "\n").encode("ascii"))
+                arduino.flush()
+                print("[BOX] Arduino 응답 전송:", result)
+            except Exception as e:
+                print("[BOX] Arduino 응답 실패:", e)
+                # 끊어진 연결은 재연결 루프에서 복구하도록 합니다.
+                raise
+
+# ============================================================
+# 관리자 인증 API
+# ============================================================
+
+@app.post("/api/admin/login")
+def admin_login(data: AdminLoginRequest):
+    if not ADMIN_PASSWORD_HASH:
+        raise HTTPException(
+            status_code=500,
+            detail="관리자 비밀번호가 설정되지 않았습니다."
+        )
+
+    password_hash = hashlib.sha256(
+        data.password.encode()
+    ).hexdigest()
+
+    if not secrets.compare_digest(
+        password_hash,
+        ADMIN_PASSWORD_HASH
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="비밀번호가 올바르지 않습니다."
+        )
+
+    token = secrets.token_hex(32)
+    admin_sessions.add(token)
+
+    return {
+        "success": True,
+        "token": token
+    }
+
+
+@app.get("/api/admin/check")
+def admin_check(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    return {
+        "authenticated": True
+    }
+
+
+@app.post("/api/admin/logout")
+def admin_logout(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    admin_sessions.discard(
+        x_admin_token
+    )
+
+    return {
+        "success": True
+    }
+
+
+@app.post("/api/locker/reset")
+def locker_reset(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    reset_requests.put(True)
+
+    return {
+        "success": True,
+        "message": "보관함 기준 사진 초기화를 요청했습니다."
+    }
+
+
+# ============================================================
+# 관리자용 습득물 전체 목록
+# 반환 완료 포함 / 비공개 상세 포함
+# ============================================================
+
+@app.get("/api/admin/found-items")
+def admin_get_found_items(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name,
+            category,
+            color,
+            image_path,
+            detected_at,
+            status,
+            features,
+            is_private,
+            location
+        FROM found_items
+        ORDER BY detected_at DESC
+        """
+    )
+
+    rows = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    result = []
+
+    for row in rows:
+        result.append(
+            {
+                "id": row["id"],
+                "item_name": row["item_name"],
+                "category": row["category"],
+                "color": row["color"],
+                "features": row["features"],
+                "is_private": bool(row["is_private"]),
+                "location": row["location"],
+                "detected_at": (
+                    row["detected_at"].isoformat()
+                    if row["detected_at"]
+                    else None
+                ),
+                "status": row["status"],
+                "image_url": (
+                    f"/api/admin/found-items/{row['id']}/image"
+                    if row["image_path"]
+                    else None
+                ),
+            }
+        )
+
+    return result
+
+
+# ============================================================
+# 관리자용 습득물 사진
+# 비공개 물건도 관리자 인증 후 제공
+# 비공개 물건 사진은 findbox_ai.py에서 이미 모자이크되어 저장됨
+# ============================================================
+
+@app.get("/api/admin/found-items/{item_id}/image")
+def admin_get_found_item_image(
+    item_id: int,
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT image_path
+        FROM found_items
+        WHERE id = %s
+        """,
+        (item_id,)
+    )
+
+    item = cursor.fetchone()
+
+    cursor.close()
+    connection.close()
+
+    if not item:
+        raise HTTPException(
+            status_code=404,
+            detail="습득물을 찾을 수 없습니다."
+        )
+
+    image_path = resolve_photo_path(
+        item["image_path"]
+    )
+
+    if image_path is None or not image_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="사진 파일을 찾을 수 없습니다."
+        )
+
+    return FileResponse(
+        path=str(image_path),
+        media_type="image/jpeg"
+    )
+
+
+# ============================================================
+# 관리자 반환 완료
+# - 선택한 습득물만 returned
+# - body.lost_item_id가 있으면 선택한 분실물만 found
+# - 두 DB 변경은 하나의 트랜잭션으로 처리
+# - 이미 반환/닫힘 상태면 409
+# - 비공개 습득물은 성공적으로 반환한 뒤 사진 삭제
+# ============================================================
+
+@app.post("/api/admin/found-items/{item_id}/return")
+def admin_return_found_item(
+    item_id: int,
+    body: ReturnFoundRequest | None = Body(default=None),
+    x_admin_token: str | None = Header(default=None),
+):
+    check_admin_token(x_admin_token)
+
+    lost_item_id = body.lost_item_id if body else None
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+    image_path_to_delete = None
+
+    try:
+        # FOR UPDATE는 중복 반환 요청이 동시에 들어오는 경우를 방지합니다.
+        cursor.execute(
+            """
+            SELECT id, status, is_private, image_path
+            FROM found_items
+            WHERE id = %s
+            FOR UPDATE
+            """,
+            (item_id,),
+        )
+        found = cursor.fetchone()
+
+        if not found:
+            raise HTTPException(status_code=404, detail="습득물을 찾을 수 없습니다.")
+        if found["status"] != FOUND_STORED_STATUS:
+            raise HTTPException(status_code=409, detail="이미 반환했거나 반환할 수 없는 습득물입니다.")
+
+        if lost_item_id is not None:
+            cursor.execute(
+                """
+                SELECT id, status
+                FROM lost_items
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (lost_item_id,),
+            )
+            lost = cursor.fetchone()
+            if not lost:
+                raise HTTPException(status_code=404, detail="분실물을 찾을 수 없습니다.")
+            if lost["status"] not in LOST_ACTIVE_STATUSES:
+                raise HTTPException(status_code=409, detail="이미 찾음 처리된 분실물입니다.")
+
+        # 사진 삭제는 DB 커밋이 완료된 후 수행합니다.
+        if bool(found["is_private"]) and found["image_path"]:
+            image_path_to_delete = resolve_photo_path(found["image_path"])
+
+        if bool(found["is_private"]):
+            cursor.execute(
+                """
+                UPDATE found_items
+                SET status = 'returned', image_path = NULL
+                WHERE id = %s AND status = 'stored'
+                """,
+                (item_id,),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE found_items
+                SET status = 'returned'
+                WHERE id = %s AND status = 'stored'
+                """,
+                (item_id,),
+            )
+        if cursor.rowcount != 1:
+            raise HTTPException(status_code=409, detail="습득물 상태가 변경되어 반환할 수 없습니다.")
+
+        if lost_item_id is not None:
+            cursor.execute(
+                """
+                UPDATE lost_items
+                SET status = 'found'
+                WHERE id = %s AND status IN ('lost', 'searching')
+                """,
+                (lost_item_id,),
+            )
+            if cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="분실물 상태가 변경되어 반환할 수 없습니다.")
+
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+    if image_path_to_delete and image_path_to_delete.exists():
+        try:
+            image_path_to_delete.unlink()
+        except OSError as e:
+            print("[ADMIN] 비공개 사진 삭제 실패:", e)
+
+    print("[ADMIN] 반환 완료:", item_id, "연결 분실물:", lost_item_id)
+    return {
+        "success": True,
+        "id": item_id,
+        "status": FOUND_RETURNED_STATUS,
+        "lost_item_id": lost_item_id,
+        "lost_status": LOST_CLOSED_STATUS if lost_item_id is not None else None,
+    }
+
+
+# ============================================================
+# 분실물 찾음 처리 / 삭제 (관리자 전용)
+# ============================================================
+
+@app.post("/api/admin/lost-items/{item_id}/close")
+def admin_close_lost_item(
+    item_id: int,
+    x_admin_token: str | None = Header(default=None),
+):
+    check_admin_token(x_admin_token)
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT id, status FROM lost_items WHERE id = %s FOR UPDATE",
+            (item_id,),
+        )
+        lost = cursor.fetchone()
+        if not lost:
+            raise HTTPException(status_code=404, detail="분실물을 찾을 수 없습니다.")
+        if lost["status"] not in LOST_ACTIVE_STATUSES:
+            raise HTTPException(status_code=409, detail="이미 찾음 처리된 분실물입니다.")
+
+        cursor.execute(
+            """
+            UPDATE lost_items SET status = 'found'
+            WHERE id = %s AND status IN ('lost', 'searching')
+            """,
+            (item_id,),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(status_code=409, detail="분실물 상태가 변경되어 닫을 수 없습니다.")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+    return {"success": True, "id": item_id, "status": LOST_CLOSED_STATUS}
+
+
+@app.delete("/api/admin/lost-items/{item_id}")
+def admin_delete_lost_item(
+    item_id: int,
+    x_admin_token: str | None = Header(default=None),
+):
+    check_admin_token(x_admin_token)
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+    try:
+        cursor.execute(
+            "SELECT id FROM lost_items WHERE id = %s FOR UPDATE",
+            (item_id,),
+        )
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="분실물을 찾을 수 없습니다.")
+
+        # 외래키 제약 조건을 고려하여 연결된 매칭부터 지웁니다.
+        cursor.execute("DELETE FROM matches WHERE lost_item_id = %s", (item_id,))
+        deleted_matches = cursor.rowcount
+        cursor.execute("DELETE FROM lost_items WHERE id = %s", (item_id,))
+        if cursor.rowcount != 1:
+            raise HTTPException(status_code=409, detail="분실물 삭제에 실패했습니다.")
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+        connection.close()
+
+    return {"success": True, "id": item_id, "deleted_matches": deleted_matches}
+
+
+# ============================================================
+# 관리자용 매칭 전체 목록
+# ============================================================
+
+@app.get("/api/admin/matches")
+def admin_get_matches(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            m.id,
+            m.lost_item_id,
+            m.found_item_id,
+            m.score,
+            m.match_data,
+            m.created_at,
+
+            l.item_name AS lost_item_name,
+            l.category AS lost_category,
+            l.color AS lost_color,
+            l.status AS lost_status,
+
+            f.item_name AS found_item_name,
+            f.category AS found_category,
+            f.color AS found_color,
+            f.status AS found_status,
+            f.is_private AS found_is_private
+
+        FROM matches m
+
+        JOIN lost_items l
+            ON l.id = m.lost_item_id
+
+        JOIN found_items f
+            ON f.id = m.found_item_id
+
+        WHERE l.status IN ('lost', 'searching')
+          AND f.status = 'stored'
+
+        ORDER BY m.created_at DESC, m.score DESC
+        """
+    )
+
+    rows = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    result = []
+
+    for row in rows:
+        match_data = row["match_data"]
+
+        if isinstance(match_data, str):
+            try:
+                match_data = json.loads(
+                    match_data
+                )
+            except json.JSONDecodeError:
+                pass
+
+        result.append(
+            {
+                "id": row["id"],
+                "lost_item_id": row["lost_item_id"],
+                "found_item_id": row["found_item_id"],
+                "lost_status": row["lost_status"],
+                "score": float(row["score"]),
+                "match_data": match_data,
+                "created_at": (
+                    row["created_at"].isoformat()
+                    if row["created_at"]
+                    else None
+                ),
+                "lost_item": {
+                    "item_name": row["lost_item_name"],
+                    "category": row["lost_category"],
+                    "color": row["lost_color"],
+                    "status": row["lost_status"],
+                },
+                "found_item": {
+                    "item_name": row["found_item_name"],
+                    "category": row["found_category"],
+                    "color": row["found_color"],
+                    "status": row["found_status"],
+                    "is_private": bool(
+                        row["found_is_private"]
+                    ),
+                },
+            }
+        )
+
+    return result
+
+
+# ============================================================
+# 공개 습득물 목록 API
+# ============================================================
+
+@app.get("/api/found-items")
+def get_found_items():
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name,
+            category,
+            color,
+            image_path,
+            detected_at,
+            status,
+            features,
+            is_private,
+            location
+        FROM found_items
+        WHERE status = 'stored'
+        ORDER BY detected_at DESC
+        """
+    )
+
+    rows = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    result = []
+
+    for row in rows:
+        item = {
+            "id": row["id"],
+            "category": row["category"],
+            "color": row["color"],
+            "location": row["location"],
+            "detected_at": (
+                row["detected_at"].isoformat()
+                if row["detected_at"]
+                else None
+            ),
+            "status": row["status"],
+            "is_private": bool(row["is_private"])
+        }
+
+        if not row["is_private"]:
+            item["item_name"] = row["item_name"]
+            item["features"] = row["features"]
+            item["image_url"] = (
+                f"/api/found-items/{row['id']}/image"
+            )
+
+        result.append(item)
+
+    return result
+
+
+@app.get("/api/found-items/{item_id}/image")
+def get_found_item_image(item_id: int):
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            image_path,
+            is_private
+        FROM found_items
+        WHERE id = %s
+        """,
+        (item_id,)
+    )
+
+    item = cursor.fetchone()
+
+    cursor.close()
+    connection.close()
+
+    if not item:
+        raise HTTPException(
+            status_code=404,
+            detail="습득물을 찾을 수 없습니다."
+        )
+
+    if item["is_private"]:
+        # 공개 API에서는 비공개 물품 사진의 존재 자체를 노출하지 않음
+        raise HTTPException(
+            status_code=404,
+            detail="사진 파일을 찾을 수 없습니다."
+        )
+
+    image_path = resolve_photo_path(
+        item["image_path"]
+    )
+
+    if image_path is None or not image_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="사진 파일을 찾을 수 없습니다."
+        )
+
+    return FileResponse(
+        path=str(image_path),
+        media_type="image/jpeg"
+    )
+
+
+# ============================================================
+# 분실물 등록 API
+# ============================================================
+
+@app.post("/api/lost-items")
+def create_lost_item(data: LostItemCreate):
+    item_name = clean_text(data.item_name)
+    features = (
+        clean_text(data.features)
+        if data.features
+        else None
+    )
+    lost_location = clean_text(
+        data.lost_location
+    )
+
+    category = allowed_value(
+        data.category,
+        CATEGORIES
+    )
+
+    if category is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "올바르지 않은 종류입니다.",
+                "received": data.category,
+                "allowed": CATEGORIES
+            }
+        )
+
+    color = allowed_value(
+        data.color,
+        COLORS
+    )
+
+    if color is None:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "올바르지 않은 색상입니다.",
+                "received": data.color,
+                "allowed": COLORS
+            }
+        )
+
+    if not item_name:
+        raise HTTPException(
+            status_code=400,
+            detail="물품 이름을 입력해 주세요."
+        )
+
+    if not lost_location:
+        raise HTTPException(
+            status_code=400,
+            detail="분실 장소를 입력해 주세요."
+        )
+
+    connection = get_db()
+    cursor = connection.cursor()
+
+    cursor.execute(
+        """
+        INSERT INTO lost_items
+        (
+            item_name,
+            category,
+            color,
+            features,
+            lost_location,
+            lost_at,
+            status
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            item_name,
+            category,
+            color,
+            features,
+            lost_location,
+            data.lost_at,
+            LOST_ACTIVE_STATUSES[0]
+        )
+    )
+
+    connection.commit()
+    lost_id = cursor.lastrowid
+
+    cursor.close()
+    connection.close()
+
+    print(
+        "[DB] 분실물 저장 완료, ID:",
+        lost_id
+    )
+
+    lost = {
+        "id": lost_id,
+        "name": item_name,
+        "category": category,
+        "color": color,
+        "features": features,
+        "place": lost_location,
+        "lost_at": data.lost_at,
+        "status": LOST_ACTIVE_STATUSES[0]
+    }
+
+    found_items = get_stored_found_items()
+
+    public_matches = []
+
+    for found, result in top_found(
+        lost,
+        found_items,
+        n=3
+    ):
+        save_match(
+            lost_id,
+            found["id"],
+            result
+        )
+
+        print(
+            "[MATCH]",
+            "습득물 ID:",
+            found["id"],
+            "/ 점수:",
+            round(result.score, 1)
+        )
+
+        public_matches.append(
+            result.to_dict()
+        )
+
+    return {
+        "success": True,
+        "lost_item_id": lost_id,
+        "matches": public_matches
+    }
+
+
+# ============================================================
+# 관리자용 분실물 목록 API
+# POST /api/lost-items 는 공개 등록용으로 유지
+# GET 목록은 관리자 인증 필요
+# ============================================================
+
+def _get_admin_lost_items_data():
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name,
+            category,
+            color,
+            features,
+            lost_location,
+            lost_at,
+            image_path,
+            status,
+            created_at
+        FROM lost_items
+        ORDER BY created_at DESC
+        """
+    )
+
+    rows = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    result = []
+
+    for row in rows:
+        result.append(
+            {
+                "id": row["id"],
+                "item_name": row["item_name"],
+                "category": row["category"],
+                "color": row["color"],
+                "features": row["features"],
+                "lost_location": row["lost_location"],
+                "lost_at": (
+                    row["lost_at"].isoformat()
+                    if row["lost_at"]
+                    else None
+                ),
+                "status": row["status"],
+                "created_at": (
+                    row["created_at"].isoformat()
+                    if row["created_at"]
+                    else None
+                ),
+                # 분실물 사진 업로드 API는 아직 미구현
+                "image_url": None
+            }
+        )
+
+    return result
+
+
+@app.get("/api/admin/lost-items")
+def admin_get_lost_items(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+    return _get_admin_lost_items_data()
+
+
+# 예전 주소를 직접 호출해도 공개되지 않도록 보호
+@app.get("/api/lost-items")
+def protected_get_lost_items(
+    x_admin_token: str | None = Header(default=None)
+):
+    check_admin_token(x_admin_token)
+    return _get_admin_lost_items_data()
+
+
+# ============================================================
+# 공개 AI 매칭 상세 조회 API
+# 웹에서 /match/{습득물ID} 로 호출
+#
+# 공개 응답에는 필요한 값만 제공:
+# - 일반 물품: 분실물 이름, 점수, 등급, 항목별 점수, 매칭 이유
+# - 비공개 물품: 점수, 등급, 안내 문구만 제공
+# ============================================================
+
+PRIVATE_MATCH_NOTICE = (
+    "개인정보 보호 물품이라 자세한 정보는 공개하지 않습니다. "
+    "신분증을 가지고 관리자에게 방문하세요."
+)
+
+
+def _public_score(value) -> int:
+    if value is None:
+        return 0
+    return int(round(float(value)))
+
+
+def _public_criteria(breakdown: dict) -> list[dict]:
+    labels = {
+        "category": "종류",
+        "color": "색상",
+        "features": "특징",
+        "time": "시간",
+    }
+
+    result = []
+
+    for key in ("category", "color", "features", "time"):
+        data = breakdown.get(key)
+
+        # 정보가 없어 계산에서 제외된 항목은 공개 목록에서도 제외
+        if not isinstance(data, dict):
+            continue
+
+        result.append(
+            {
+                "key": key,
+                "label": labels[key],
+                "score": _public_score(data.get("earned")),
+                "max_score": _public_score(data.get("weight")),
+            }
+        )
+
+    return result
+
+
+def _get_public_match_result(found_item_id: int):
+    connection = get_db()
+    cursor = connection.cursor(dictionary=True)
+
+    # 선택한 습득물
+    cursor.execute(
+        """
+        SELECT
+            id,
+            item_name,
+            category,
+            color,
+            features,
+            detected_at,
+            status,
+            is_private,
+            location
+        FROM found_items
+        WHERE id = %s
+          AND status = 'stored'
+        """,
+        (found_item_id,)
+    )
+
+    found = cursor.fetchone()
+
+    if not found:
+        cursor.close()
+        connection.close()
+
+        raise HTTPException(
+            status_code=404,
+            detail="습득물을 찾을 수 없습니다."
+        )
+
+    # 이 습득물과 연결된, 아직 반환되지 않은 분실물 후보
+    cursor.execute(
+        """
+        SELECT DISTINCT
+            l.id,
+            l.item_name,
+            l.category,
+            l.color,
+            l.features,
+            l.lost_location,
+            l.lost_at,
+            l.status
+        FROM matches m
+        JOIN lost_items l
+            ON l.id = m.lost_item_id
+        WHERE m.found_item_id = %s
+          AND l.status IN ('lost', 'searching')
+        ORDER BY l.id DESC
+        """,
+        (found_item_id,)
+    )
+
+    lost_rows = cursor.fetchall()
+
+    cursor.close()
+    connection.close()
+
+    found_for_compare = {
+        "id": found["id"],
+        "name": found["item_name"],
+        "category": found["category"],
+        "color": found["color"],
+        "features": found["features"],
+        "is_private": bool(found["is_private"]),
+        "location": found["location"],
+        "registered_at": found["detected_at"],
+        "status": found["status"],
+    }
+
+    matches = []
+
+    for lost in lost_rows:
+        lost_for_compare = {
+            "id": lost["id"],
+            "name": lost["item_name"],
+            "category": lost["category"],
+            "color": lost["color"],
+            "features": lost["features"],
+            "place": lost["lost_location"],
+            "lost_at": lost["lost_at"],
+            "status": lost["status"],
+        }
+
+        # 공개 화면도 현재 findbox_match.py 규칙으로 다시 확인
+        result = compare(
+            lost_for_compare,
+            found_for_compare
+        )
+
+        # 불가능한 시간 / 반환 완료 / 계산 불가
+        if result is None:
+            continue
+
+        # 30점 미만 결과는 공개하지 않음
+        if result.score < 30:
+            continue
+
+        score = _public_score(result.score)
+
+        if result.is_private:
+            matches.append(
+                {
+                    "score": score,
+                    "match_level": result.level,
+                    "is_private": True,
+                    "notice": PRIVATE_MATCH_NOTICE,
+                }
+            )
+            continue
+
+        matches.append(
+            {
+                "lost_item_name": lost["item_name"],
+                "score": score,
+                "match_level": result.level,
+                "criteria": _public_criteria(result.breakdown),
+                "message": " ".join(result.reasons),
+                "is_private": False,
+            }
+        )
+
+    matches.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return {
+        "found_item_id": found_item_id,
+        "matches": matches
+    }
+
+
+@app.get("/match/{found_item_id}")
+def public_match_result(found_item_id: int):
+    return _get_public_match_result(found_item_id)
+
+
+# /api 경로를 사용하는 프론트엔드도 함께 지원
+@app.get("/api/match/{found_item_id}")
+def public_match_result_api(found_item_id: int):
+    return _get_public_match_result(found_item_id)
+
+
+# =========================================
+# FindBox 카메라 + 아두이노 자동 실행
+# =========================================
+
+@app.on_event("startup")
+def start_box_worker():
+    print("[BOX] 보관함 자동 실행 시작")
+
+    worker = threading.Thread(
+        target=box_worker,
+        daemon=True
+    )
+
+    worker.start()
+
+
+# ============================================================
+# FastAPI에서 웹 파일을 함께 제공하는 경우에만 첫 화면 연결
+# (웹은 별도의 Node 서버 localhost:8080에서도 실행할 수 있습니다.)
+# ============================================================
+
+WEB_DIR = BASE_DIR / "web"
+if (WEB_DIR / "index.html").is_file():
+    # API 라우트보다 아래에서 등록해야 기존 /api, /match 경로가 유지됩니다.
+    app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="web")
+else:
+    print("[WEB] web/index.html 없음 - FastAPI 정적 웹 연결 생략 (별도 웹 서버 사용 가능)")
